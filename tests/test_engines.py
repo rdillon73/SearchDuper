@@ -1,0 +1,145 @@
+from types import SimpleNamespace
+
+import pytest
+from ddgs.engines import ENGINES as DDGS_ENGINES
+from ddgs.exceptions import DDGSException
+from ddgs.http_client import HttpClient
+
+from searchduper import engines
+
+
+def page_of(*urls):
+    return [{"title": "T", "href": url, "body": "B"} for url in urls]
+
+
+@pytest.fixture
+def fake_ddgs(monkeypatch):
+    """Replace ddgs with canned pages: {engine: [page or exception, ...]}."""
+    pages = {}
+    calls = []
+
+    class FakeDDGS:
+        def __init__(self, timeout):
+            assert timeout
+
+        def text(self, query, backend, page, max_results):
+            calls.append((query, backend, page))
+            canned = pages[backend]
+            result = canned[page - 1] if page <= len(canned) else DDGSException("No results found.")
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    monkeypatch.setattr(engines, "DDGS", FakeDDGS)
+    monkeypatch.setattr(engines, "PAUSE_BETWEEN_PAGES_SECONDS", 0)
+    return pages, calls
+
+
+def test_all_our_engines_are_enabled_in_ddgs():
+    # Fails when a new ddgs release disables an engine we rely on.
+    assert set(engines.ENGINES) <= set(DDGS_ENGINES["text"])
+
+
+def test_requests_pages_until_the_limit(fake_ddgs):
+    pages, calls = fake_ddgs
+    pages["brave"] = [
+        page_of("https://a.com", "https://b.com"),
+        page_of("https://c.com", "https://d.com"),
+    ]
+
+    report = engines.search_engine("brave", "C# & R&D", 3)
+
+    assert [(h.url, h.position) for h in report.hits] == [
+        ("https://a.com", 1),
+        ("https://b.com", 2),
+        ("https://c.com", 3),
+    ]
+    assert report.problem is None
+    assert calls == [("C# & R&D", "brave", 1), ("C# & R&D", "brave", 2)]
+
+
+def test_stops_when_a_page_repeats(fake_ddgs):
+    pages, calls = fake_ddgs
+    pages["brave"] = [page_of("https://a.com")] * 5
+
+    assert len(engines.search_engine("brave", "q", 50).hits) == 1
+    assert len(calls) == 2
+
+
+def test_running_out_of_results_is_not_a_problem(fake_ddgs):
+    pages, _ = fake_ddgs
+    pages["brave"] = [page_of("https://a.com")]
+
+    report = engines.search_engine("brave", "q", 50)
+
+    assert len(report.hits) == 1
+    assert report.problem is None
+
+
+def test_an_empty_first_page_is_reported(fake_ddgs):
+    pages, _ = fake_ddgs
+    pages["brave"] = []
+
+    assert "refused" in engines.search_engine("brave", "q", 50).problem
+
+
+def test_a_later_failure_keeps_earlier_results(fake_ddgs):
+    pages, _ = fake_ddgs
+    pages["brave"] = [page_of("https://a.com"), DDGSException("timed out")]
+
+    report = engines.search_engine("brave", "q", 50)
+
+    assert len(report.hits) == 1
+    assert report.problem == "timed out"
+
+
+def test_one_failing_engine_does_not_affect_the_others(fake_ddgs):
+    pages, _ = fake_ddgs
+    pages["brave"] = [RuntimeError("boom")]
+    pages["mojeek"] = [page_of("https://a.com")]
+
+    brave, mojeek = engines.search_all(["brave", "mojeek"], "q", 1)
+
+    assert (brave.engine, brave.problem) == ("brave", "RuntimeError: boom")
+    assert (mojeek.engine, len(mojeek.hits)) == ("mojeek", 1)
+
+
+def test_an_engine_disabled_in_ddgs_is_never_queried(fake_ddgs):
+    _, calls = fake_ddgs
+
+    assert "not available" in engines.search_engine("google", "q", 1).problem
+    assert calls == []
+
+
+def test_results_without_usable_links_are_reported(fake_ddgs):
+    # Brave has been seen returning relative redirects instead of the real links.
+    pages, _ = fake_ddgs
+    pages["brave"] = [page_of("/go/v1/abc", "/go/v1/def")]
+
+    report = engines.search_engine("brave", "q", 50)
+
+    assert report.hits == []
+    assert "without usable links" in report.problem
+
+
+def test_works_with_the_real_ddgs_library(monkeypatch):
+    html = """<ul class="results-standard">
+        <li><h2><a href="https://a.com/1">First</a></h2><p class="s">Text one</p></li>
+        <li><h2><a href="https://a.com/2">Second</a></h2><p class="s">Text two</p></li>
+    </ul>"""
+    requests = []
+
+    def fake_request(self, method, url, params):
+        requests.append((url, params))
+        return SimpleNamespace(status_code=200, text=html)
+
+    monkeypatch.setattr(HttpClient, "request", fake_request)
+
+    report = engines.search_engine("mojeek", "C# & R&D", 2)
+
+    assert report.problem is None
+    assert [(h.title, h.url, h.snippet) for h in report.hits] == [
+        ("First", "https://a.com/1", "Text one"),
+        ("Second", "https://a.com/2", "Text two"),
+    ]
+    assert requests == [("https://www.mojeek.com/search", {"q": "C# & R&D"})]
