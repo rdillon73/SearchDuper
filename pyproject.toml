@@ -1,0 +1,43 @@
+# Describes the project to Python's tools: pip reads this file to install SearchDuper.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "searchduper"
+description = "A simple meta-search that queries different search engines and collates unique results in a CSV file."
+readme = "README.md"
+license-files = ["LICENSE"]
+authors = [{ name = "Roberto Dillon" }]
+requires-python = ">=3.10"
+dependencies = []  # Only the Python standard library is needed
+dynamic = ["version"]  # Read from the code: see [tool.setuptools.dynamic] below
+
+# Tools for working on the code, installed with: pip install -e ".[dev]"
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.9"]
+
+# Creates the "searchduper" command, as an alternative to "python -m searchduper".
+[project.scripts]
+searchduper = "searchduper.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/rdillon73/SearchDuper"
+
+[tool.setuptools]
+packages = ["searchduper"]
+
+[tool.setuptools.dynamic]
+version = { attr = "searchduper.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# Ruff checks the code for mistakes and keeps its formatting consistent.
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# Style (E), mistakes (F), import order (I), outdated Python (UP) and likely bugs (B).
+select = ["E", "F", "I", "UP", "B"]
