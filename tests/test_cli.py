@@ -69,18 +69,25 @@ def test_unwritable_output_is_an_error(reports, capsys):
     assert "Could not save" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("args", [["-s", " "], ["-s", "q", "-n", "0"], ["-s", "q", "-e", "google"]])
+@pytest.mark.parametrize(
+    "args", [["-s", " "], ["-s", "q", "-n", "0"], ["-s", "q", "-e", "altavista"]]
+)
 def test_invalid_arguments_are_rejected(args):
     with pytest.raises(SystemExit):
         cli.main(args)
 
 
-def test_the_paid_engine_is_only_used_when_asked_for(monkeypatch):
-    monkeypatch.setenv("BRAVE_API_KEY", "secret-key")
+def test_default_engines_and_announced_cost(monkeypatch, capsys):
     used = []
-    monkeypatch.setattr(cli, "search_all", lambda engines, query, limit: used.append(engines) or [])
+    monkeypatch.setattr(cli, "search_all", lambda *args: used.append(args) or [])
 
     cli.main(["-s", "q"])
-    cli.main(["-s", "q", "-e", "mojeek", "brave-api"])
+    assert used == [(["google", "bing"], "q", 20)]
+    assert "SerpApi searches this can use: 4" in capsys.readouterr().out
 
-    assert used == [["startpage", "duckduckgo", "mojeek"], ["mojeek", "brave-api"]]
+    cli.main(["-s", "q", "-n", "11", "-e", "yahoo", "brave-api", "yahoo"])
+    assert used[1] == (["yahoo", "brave-api"], "q", 11)
+    assert "SerpApi searches this can use: 2" in capsys.readouterr().out
+
+    cli.main(["-s", "q", "-e", "brave-api"])
+    assert "SerpApi" not in capsys.readouterr().out

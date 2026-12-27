@@ -1,7 +1,8 @@
-"""Fetch results from each search engine."""
+"""Fetch results from each search engine, through official search APIs."""
 
 import html
 import json
+import math
 import os
 import time
 from collections.abc import Iterator
@@ -11,32 +12,28 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from ddgs.engines import ENGINES as DDGS_ENGINES
-from ddgs.exceptions import DDGSException
-
 from searchduper.results import Hit, canonical_url
 
-# Searched by default, through the ddgs library. Each draws on a different index (Google's,
-# mostly Bing's, and Mojeek's own), so a link found by several of them is a meaningful signal.
-# Bing itself is left out on purpose: it answers automated searches with unrelated results.
-DEFAULT_ENGINES = ("startpage", "duckduckgo", "mojeek")
+# SerpApi searches these engines for us. The value is the parameter each one uses for the query.
+SERPAPI_ENGINES = {"google": "q", "bing": "q", "duckduckgo": "q", "yahoo": "p"}
+SERPAPI_URL = "https://serpapi.com/search.json"
+SERPAPI_KEY_VARIABLE = "SERPAPI_KEY"
+SERPAPI_RESULTS_PER_SEARCH = 10  # Typical, but engines can return a few more or fewer
 
-# Not a default because it hides the real links from ddgs 9.16.
-DDGS_ENGINE_NAMES = (*DEFAULT_ENGINES, "brave")
-
-# Brave's official API. Brave charges for each request, so it is only used when asked for.
+# Brave's official API, which has its own key and charges.
 BRAVE_API = "brave-api"
 BRAVE_API_URL = "https://api.search.brave.com/res/v1/web/search"
 BRAVE_API_KEY_VARIABLE = "BRAVE_API_KEY"
 BRAVE_API_PAGE_SIZE = 20  # The most that Brave allows
 BRAVE_API_MAX_PAGES = 10  # The most that Brave allows
+BRAVE_API_PAUSE_SECONDS = 1.0
 
-ENGINES = (*DDGS_ENGINE_NAMES, BRAVE_API)
+ENGINES = (*SERPAPI_ENGINES, BRAVE_API)
 
-TIMEOUT_SECONDS = 10
-PAUSE_BETWEEN_PAGES_SECONDS = 1.0
+# Yahoo and DuckDuckGo mostly repeat Bing's results, so by default they aren't worth a search.
+DEFAULT_ENGINES = ("google", "bing")
 
-NO_RESULTS_ON_PAGE = "sent a page without results (no matches, or a bot check)"
+TIMEOUT_SECONDS = 60  # SerpApi answers once the engine has, which can take a while
 
 Page = list[dict[str, str]]  # Results with the keys "title", "href" and "body"
 
@@ -54,15 +51,22 @@ class EngineReport:
     problem: str | None = None
 
 
+def search_all(engines: list[str], query: str, limit: int) -> list[EngineReport]:
+    """Query all engines at the same time. Reports come back in the order of `engines`."""
+    with ThreadPoolExecutor(max_workers=len(engines)) as executor:
+        return list(executor.map(lambda engine: search_engine(engine, query, limit), engines))
+
+
 def search_engine(engine: str, query: str, limit: int) -> EngineReport:
     """Collect up to `limit` results from one engine, requesting as many pages as needed."""
     report = EngineReport(engine)
-    pages = brave_api_pages(query) if engine == BRAVE_API else ddgs_pages(engine, query)
+    if engine == BRAVE_API:
+        pages = brave_api_pages(query)
+    else:
+        pages = serpapi_pages(engine, query, serpapi_searches(limit))
     seen = set()
-    received_any = False
     try:
         for page in pages:
-            received_any = received_any or bool(page)
             found_new = False
             for item in page:
                 key = canonical_url(item["href"])
@@ -71,7 +75,7 @@ def search_engine(engine: str, query: str, limit: int) -> EngineReport:
                     found_new = True
                     position = len(report.hits) + 1
                     report.hits.append(Hit(item["title"], item["href"], item["body"], position))
-            # Stopping here means the next page is never requested.
+            # Stopping here means the next page is never requested, or paid for.
             if not found_new or len(report.hits) >= limit:
                 break
     except EngineError as error:
@@ -80,54 +84,48 @@ def search_engine(engine: str, query: str, limit: int) -> EngineReport:
         report.problem = _one_line(f"{type(error).__name__}: {error}")
 
     if not report.hits and not report.problem:
-        report.problem = (
-            "returned results without usable links (its pages may have changed)"
-            if received_any
-            else "found no matches"
-        )
+        report.problem = "found no matches"
     return report
 
 
-def ddgs_pages(engine: str, query: str) -> Iterator[Page]:
-    """Yield pages of results from one of the engines supported by the ddgs library."""
-    if engine not in DDGS_ENGINES["text"]:
-        raise EngineError("not available in the installed version of ddgs")
-    client = DDGS_ENGINES["text"][engine](timeout=TIMEOUT_SECONDS)
+def serpapi_searches(limit: int) -> int:
+    """Return the most SerpApi searches that one engine may use to find `limit` results.
 
-    # ddgs itself reports a refused request as "No results found", without the HTTP status.
-    def request(*args, **kwargs) -> str:
-        response = client.http_client.request(*args, **kwargs)
-        if response.status_code != 200:
-            raise EngineError(f"refused the search (HTTP {response.status_code})")
-        return response.text
+    Without this cap, an engine returning 9 results instead of 10 would cost another search.
+    """
+    return math.ceil(limit / SERPAPI_RESULTS_PER_SEARCH)
 
-    client.request = request
 
-    page_number = 1
-    while True:
-        try:
-            results = client.search(query, page=page_number) or []
-        except DDGSException as error:
-            raise EngineError(str(error)) from error
-        if not results and page_number == 1:
-            raise EngineError(NO_RESULTS_ON_PAGE)
-        yield [{"title": r.title, "href": r.href, "body": r.body} for r in results]
-        page_number += 1
-        time.sleep(PAUSE_BETWEEN_PAGES_SECONDS)
+def serpapi_pages(engine: str, query: str, max_pages: int) -> Iterator[Page]:
+    """Yield pages of results from SerpApi. Each page is one search from the monthly allowance."""
+    key = _read_key(SERPAPI_KEY_VARIABLE)
+    url = f"{SERPAPI_URL}?{urlencode({'engine': engine, SERPAPI_ENGINES[engine]: query})}"
+
+    for _ in range(max_pages):
+        data = _get_json(f"{url}&{urlencode({'api_key': key})}")
+        error = data.get("error")
+        if error and "hasn't returned any results" not in error:
+            raise EngineError(error)
+        yield [
+            {
+                "title": item.get("title") or "",
+                "href": item.get("link") or "",
+                "body": item.get("snippet") or "",
+            }
+            for item in data.get("organic_results") or []
+        ]
+        url = (data.get("serpapi_pagination") or {}).get("next") or ""
+        # The key is added to this link, so make sure that it only ever goes to SerpApi.
+        if not url.startswith(f"{SERPAPI_URL}?"):
+            return
 
 
 def brave_api_pages(query: str) -> Iterator[Page]:
     """Yield pages of results from Brave's official API. Each page is one paid request."""
-    key = os.environ.get(BRAVE_API_KEY_VARIABLE, "").strip()
-    if not key:
-        raise EngineError(f"needs an API key in the {BRAVE_API_KEY_VARIABLE} environment variable")
-    # Python would print a malformed key as part of its own error message.
-    if not key.isascii() or not key.isprintable():
-        raise EngineError(f"{BRAVE_API_KEY_VARIABLE} doesn't contain a valid key")
-
+    key = _read_key(BRAVE_API_KEY_VARIABLE)
     for page in range(BRAVE_API_MAX_PAGES):
         if page > 0:
-            time.sleep(PAUSE_BETWEEN_PAGES_SECONDS)
+            time.sleep(BRAVE_API_PAUSE_SECONDS)
         parameters = {
             "q": query,
             "count": BRAVE_API_PAGE_SIZE,
@@ -135,16 +133,7 @@ def brave_api_pages(query: str) -> Iterator[Page]:
             "result_filter": "web,query",
             "text_decorations": "false",
         }
-        request = Request(
-            f"{BRAVE_API_URL}?{urlencode(parameters)}",
-            headers={"Accept": "application/json", "X-Subscription-Token": key},
-        )
-        try:
-            with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-                data = json.load(response)
-        except HTTPError as error:
-            raise EngineError(_brave_api_error(error)) from error
-
+        data = _get_json(f"{BRAVE_API_URL}?{urlencode(parameters)}", {"X-Subscription-Token": key})
         yield [
             {
                 "title": html.unescape(item.get("title") or ""),
@@ -157,20 +146,33 @@ def brave_api_pages(query: str) -> Iterator[Page]:
             return
 
 
-def _brave_api_error(error: HTTPError) -> str:
-    """Describe a refused request, with Brave's own explanation when there is one."""
-    message = f"HTTP {error.code}"
+def _read_key(variable: str) -> str:
+    key = os.environ.get(variable, "").strip()
+    if not key:
+        raise EngineError(f"needs an API key in the {variable} environment variable (see README)")
+    # Python would print a malformed key as part of its own error message.
+    if not key.isascii() or not key.isprintable():
+        raise EngineError(f"{variable} doesn't contain a valid key")
+    return key
+
+
+def _get_json(url: str, headers: dict[str, str] | None = None) -> dict:
+    request = Request(url, headers={"Accept": "application/json", **(headers or {})})
     try:
-        detail = json.load(error)["error"]["detail"]
+        with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            return json.load(response)
+    except HTTPError as error:
+        raise EngineError(_describe(error)) from error
+
+
+def _describe(error: HTTPError) -> str:
+    """Describe a refused request, with the API's own explanation when there is one."""
+    try:
+        reason = json.load(error)["error"]  # Text from SerpApi, an object from Brave
+        reason = reason if isinstance(reason, str) else reason["detail"]
     except (ValueError, KeyError, TypeError, OSError):
-        detail = error.reason
-    return f"{message}: {detail}" if detail else message
-
-
-def search_all(engines: list[str], query: str, limit: int) -> list[EngineReport]:
-    """Query all engines at the same time. Reports come back in the order of `engines`."""
-    with ThreadPoolExecutor(max_workers=len(engines)) as executor:
-        return list(executor.map(lambda engine: search_engine(engine, query, limit), engines))
+        reason = error.reason
+    return f"HTTP {error.code}: {reason}"
 
 
 def _one_line(error: object, max_length: int = 160) -> str:

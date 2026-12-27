@@ -9,7 +9,7 @@ readme = "README.md"
 license-files = ["LICENSE"]
 authors = [{ name = "Roberto Dillon" }]
 requires-python = ">=3.10"
-dependencies = ["ddgs>=9.16.1,<10"]
+dependencies = []
 dynamic = ["version"]
 
 [project.optional-dependencies]

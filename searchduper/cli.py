@@ -6,7 +6,13 @@ from datetime import datetime
 from pathlib import Path
 
 from searchduper import __version__
-from searchduper.engines import DEFAULT_ENGINES, ENGINES, search_all
+from searchduper.engines import (
+    DEFAULT_ENGINES,
+    ENGINES,
+    SERPAPI_ENGINES,
+    search_all,
+    serpapi_searches,
+)
 from searchduper.export import default_file_name, save_to_csv
 from searchduper.results import merge
 
@@ -51,8 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-n",
         "--num_results",
         type=positive_int,
-        default=50,
-        help="maximum number of results per engine (default: %(default)s)",
+        default=20,
+        help="maximum number of results per engine; every 10 use one SerpApi search per engine "
+        "(default: %(default)s)",
     )
     parser.add_argument(
         "-e",
@@ -76,6 +83,9 @@ def main(argv: list[str] | None = None) -> int:
 
     print_intro()
     print(f'Searching for "{args.search_query}", up to {args.num_results} results per engine...')
+    searches = serpapi_searches(args.num_results) * len(SERPAPI_ENGINES.keys() & set(engines))
+    if searches:
+        print(f"SerpApi searches this can use: {searches}")
     reports = search_all(engines, args.search_query, args.num_results)
 
     for report in reports:
