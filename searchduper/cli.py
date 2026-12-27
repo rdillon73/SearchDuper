@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from searchduper import __version__
-from searchduper.engines import ENGINES, FREE_ENGINES, search_all
+from searchduper.engines import DEFAULT_ENGINES, ENGINES, search_all
 from searchduper.export import default_file_name, save_to_csv
 from searchduper.results import merge
 
@@ -59,9 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--engines",
         nargs="+",
         choices=ENGINES,
-        default=list(FREE_ENGINES),
+        default=list(DEFAULT_ENGINES),
         metavar="ENGINE",
-        help=f"engines to use, from: {', '.join(ENGINES)} (default: all except brave-api)",
+        help=f"engines to use, from: {', '.join(ENGINES)} (default: {', '.join(DEFAULT_ENGINES)})",
     )
     parser.add_argument(
         "-o", "--output", type=Path, help="CSV file to write (default: named after the query)"

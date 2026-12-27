@@ -83,4 +83,4 @@ def test_the_paid_engine_is_only_used_when_asked_for(monkeypatch):
     cli.main(["-s", "q"])
     cli.main(["-s", "q", "-e", "mojeek", "brave-api"])
 
-    assert used == [["startpage", "duckduckgo", "brave", "mojeek"], ["mojeek", "brave-api"]]
+    assert used == [["startpage", "duckduckgo", "mojeek"], ["mojeek", "brave-api"]]

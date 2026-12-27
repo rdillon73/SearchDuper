@@ -21,7 +21,7 @@ named after the search query and the current date and time.
 |---|---|
 | `-s`, `--search_query` | What to search for (required) |
 | `-n`, `--num_results` | Maximum number of results per engine (default: 50) |
-| `-e`, `--engines` | Engines to use, for example `-e mojeek duckduckgo` (default: all except `brave-api`) |
+| `-e`, `--engines` | Engines to use, for example `-e mojeek duckduckgo` (default: `startpage duckduckgo mojeek`) |
 | `-o`, `--output` | CSV file to write, replacing it if it exists |
 | `-h`, `--help` | Show the help |
 
@@ -37,14 +37,14 @@ Links count as duplicates when they differ only by `http`/`https`, `www.`, a tra
 |---|---|
 | `startpage` | Google |
 | `duckduckgo` | Mostly Bing |
-| `brave` | Its own index |
 | `mojeek` | Its own index |
+| `brave` | Its own index. Not a default: it currently hides its links from SearchDuper |
 | `brave-api` | Brave's index, through its official paid API ([see below](#brave-search-api-optional)) |
 
 Except for `brave-api`, SearchDuper reads the engines' public web pages through the
 [ddgs](https://github.com/deedy5/ddgs) library, which needs no API keys. That also has limits:
 
-- Engines can refuse automated searches, especially from cloud servers, VPNs or after many searches in
+- Engines often refuse automated searches, especially from cloud servers, VPNs or after many searches in
   a short time. SearchDuper tells you which engines returned nothing, and uses the others.
 - Engines change their pages from time to time. If one stops working, try
   `python -m pip install --upgrade ddgs`.

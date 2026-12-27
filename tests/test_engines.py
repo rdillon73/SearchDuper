@@ -8,40 +8,45 @@ import pytest
 from ddgs.engines import ENGINES as DDGS_ENGINES
 from ddgs.exceptions import DDGSException
 from ddgs.http_client import HttpClient
+from ddgs.results import TextResult
 
 from searchduper import engines
 
 
 def page_of(*urls):
-    return [{"title": "T", "href": url, "body": "B"} for url in urls]
+    return [TextResult(title="T", href=url, body="B") for url in urls]
 
 
 @pytest.fixture
 def fake_ddgs(monkeypatch):
-    """Replace ddgs with canned pages: {engine: [page or exception, ...]}."""
+    """Replace the ddgs engines with canned pages: {engine: [page or exception, ...]}."""
     pages = {}
     calls = []
 
-    class FakeDDGS:
-        def __init__(self, timeout):
-            assert timeout
+    def fake_engine(name):
+        class FakeEngine:
+            def __init__(self, timeout):
+                assert timeout
 
-        def text(self, query, backend, page, max_results):
-            calls.append((query, backend, page))
-            canned = pages[backend]
-            result = canned[page - 1] if page <= len(canned) else DDGSException("No results found.")
-            if isinstance(result, Exception):
-                raise result
-            return result
+            def search(self, query, page):
+                calls.append((query, name, page))
+                canned = pages[name]
+                result = canned[page - 1] if page <= len(canned) else []
+                if isinstance(result, Exception):
+                    raise result
+                return result
 
-    monkeypatch.setattr(engines, "DDGS", FakeDDGS)
+        return FakeEngine
+
+    fakes = {name: fake_engine(name) for name in engines.DDGS_ENGINE_NAMES}
+    monkeypatch.setitem(DDGS_ENGINES, "text", fakes)
     monkeypatch.setattr(engines, "PAUSE_BETWEEN_PAGES_SECONDS", 0)
     return pages, calls
 
 
 def test_all_our_engines_are_enabled_in_ddgs():
     # Fails when a new ddgs release disables an engine we rely on.
-    assert set(engines.FREE_ENGINES) <= set(DDGS_ENGINES["text"])
+    assert set(engines.DDGS_ENGINE_NAMES) <= set(DDGS_ENGINES["text"])
 
 
 def test_requests_pages_until_the_limit(fake_ddgs):
@@ -84,7 +89,7 @@ def test_an_empty_first_page_is_reported(fake_ddgs):
     pages, _ = fake_ddgs
     pages["brave"] = []
 
-    assert "refused" in engines.search_engine("brave", "q", 50).problem
+    assert "bot check" in engines.search_engine("brave", "q", 50).problem
 
 
 def test_a_later_failure_keeps_earlier_results(fake_ddgs):
@@ -108,11 +113,10 @@ def test_one_failing_engine_does_not_affect_the_others(fake_ddgs):
     assert (mojeek.engine, len(mojeek.hits)) == ("mojeek", 1)
 
 
-def test_an_engine_disabled_in_ddgs_is_never_queried(fake_ddgs):
-    _, calls = fake_ddgs
+def test_an_engine_disabled_in_ddgs_is_reported(fake_ddgs, monkeypatch):
+    monkeypatch.delitem(DDGS_ENGINES["text"], "mojeek")
 
-    assert "not available" in engines.search_engine("google", "q", 1).problem
-    assert calls == []
+    assert "not available" in engines.search_engine("mojeek", "q", 1).problem
 
 
 def test_results_without_usable_links_are_reported(fake_ddgs):
@@ -147,6 +151,14 @@ def test_works_with_the_real_ddgs_library(monkeypatch):
         ("Second", "https://a.com/2", "Text two"),
     ]
     assert requests == [("https://www.mojeek.com/search", {"q": "C# & R&D"})]
+
+
+@pytest.mark.parametrize("engine", ["duckduckgo", "mojeek"])
+def test_a_refused_request_shows_the_http_status(monkeypatch, engine):
+    refusal = SimpleNamespace(status_code=403, text="Forbidden")
+    monkeypatch.setattr(HttpClient, "request", lambda *args, **kwargs: refusal)
+
+    assert engines.search_engine(engine, "q", 2).problem == "refused the search (HTTP 403)"
 
 
 @pytest.fixture

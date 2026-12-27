@@ -11,16 +11,18 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from ddgs import DDGS
 from ddgs.engines import ENGINES as DDGS_ENGINES
 from ddgs.exceptions import DDGSException
 
 from searchduper.results import Hit, canonical_url
 
-# Searched by default, through the ddgs library. Each engine draws on a different index
-# (Google's, Bing's, and Brave's and Mojeek's own), so a link found by several of them is a
-# meaningful signal. Yahoo is left out because it serves the same Bing results as DuckDuckGo.
-FREE_ENGINES = ("startpage", "duckduckgo", "brave", "mojeek")
+# Searched by default, through the ddgs library. Each draws on a different index (Google's,
+# mostly Bing's, and Mojeek's own), so a link found by several of them is a meaningful signal.
+# Bing itself is left out on purpose: it answers automated searches with unrelated results.
+DEFAULT_ENGINES = ("startpage", "duckduckgo", "mojeek")
+
+# Not a default because it hides the real links from ddgs 9.16.
+DDGS_ENGINE_NAMES = (*DEFAULT_ENGINES, "brave")
 
 # Brave's official API. Brave charges for each request, so it is only used when asked for.
 BRAVE_API = "brave-api"
@@ -29,10 +31,12 @@ BRAVE_API_KEY_VARIABLE = "BRAVE_API_KEY"
 BRAVE_API_PAGE_SIZE = 20  # The most that Brave allows
 BRAVE_API_MAX_PAGES = 10  # The most that Brave allows
 
-ENGINES = (*FREE_ENGINES, BRAVE_API)
+ENGINES = (*DDGS_ENGINE_NAMES, BRAVE_API)
 
 TIMEOUT_SECONDS = 10
 PAUSE_BETWEEN_PAGES_SECONDS = 1.0
+
+NO_RESULTS_ON_PAGE = "sent a page without results (no matches, or a bot check)"
 
 Page = list[dict[str, str]]  # Results with the keys "title", "href" and "body"
 
@@ -85,26 +89,30 @@ def search_engine(engine: str, query: str, limit: int) -> EngineReport:
 
 
 def ddgs_pages(engine: str, query: str) -> Iterator[Page]:
-    """Yield pages of results from one of the free engines."""
-    # Given an engine it doesn't know or has disabled, ddgs silently searches others instead.
+    """Yield pages of results from one of the engines supported by the ddgs library."""
     if engine not in DDGS_ENGINES["text"]:
         raise EngineError("not available in the installed version of ddgs")
+    client = DDGS_ENGINES["text"][engine](timeout=TIMEOUT_SECONDS)
 
-    client = DDGS(timeout=TIMEOUT_SECONDS)
-    page = 1
+    # ddgs itself reports a refused request as "No results found", without the HTTP status.
+    def request(*args, **kwargs) -> str:
+        response = client.http_client.request(*args, **kwargs)
+        if response.status_code != 200:
+            raise EngineError(f"refused the search (HTTP {response.status_code})")
+        return response.text
+
+    client.request = request
+
+    page_number = 1
     while True:
         try:
-            yield client.text(query, backend=engine, page=page, max_results=None)
+            results = client.search(query, page=page_number) or []
         except DDGSException as error:
-            if "No results found" not in str(error):
-                raise EngineError(str(error)) from error
-            if page == 1:
-                # ddgs reports a refused request the same way as an empty result page.
-                raise EngineError(
-                    "returned nothing (no matches, or the engine refused the request)"
-                ) from error
-            return
-        page += 1
+            raise EngineError(str(error)) from error
+        if not results and page_number == 1:
+            raise EngineError(NO_RESULTS_ON_PAGE)
+        yield [{"title": r.title, "href": r.href, "body": r.body} for r in results]
+        page_number += 1
         time.sleep(PAUSE_BETWEEN_PAGES_SECONDS)
 
 
