@@ -21,7 +21,7 @@ named after the search query and the current date and time.
 |---|---|
 | `-s`, `--search_query` | What to search for (required) |
 | `-n`, `--num_results` | Maximum number of results per engine (default: 50) |
-| `-e`, `--engines` | Engines to use, for example `-e mojeek duckduckgo` (default: all) |
+| `-e`, `--engines` | Engines to use, for example `-e mojeek duckduckgo` (default: all except `brave-api`) |
 | `-o`, `--output` | CSV file to write, replacing it if it exists |
 | `-h`, `--help` | Show the help |
 
@@ -39,15 +39,42 @@ Links count as duplicates when they differ only by `http`/`https`, `www.`, a tra
 | `duckduckgo` | Mostly Bing |
 | `brave` | Its own index |
 | `mojeek` | Its own index |
+| `brave-api` | Brave's index, through its official paid API ([see below](#brave-search-api-optional)) |
 
-SearchDuper reads the engines' public web pages through the [ddgs](https://github.com/deedy5/ddgs)
-library, so it needs no API keys. That also has limits:
+Except for `brave-api`, SearchDuper reads the engines' public web pages through the
+[ddgs](https://github.com/deedy5/ddgs) library, which needs no API keys. That also has limits:
 
 - Engines can refuse automated searches, especially from cloud servers, VPNs or after many searches in
   a short time. SearchDuper tells you which engines returned nothing, and uses the others.
 - Engines change their pages from time to time. If one stops working, try
   `python -m pip install --upgrade ddgs`.
 - Automated searches may be against an engine's terms of use. Check them before relying on SearchDuper.
+
+### Brave Search API (optional)
+Brave's official API is an alternative to reading its web pages. It is only used when you ask for it.
+
+> **Check the terms first.** Brave's terms reportedly don't allow storing search results without a
+> separate agreement, and saving results to a file is what SearchDuper does. Read the
+> [current terms](https://api-dashboard.search.brave.com/documentation/resources/terms-of-service)
+> or ask Brave before using this option.
+
+1. Get a key from the [Brave Search API](https://brave.com/search/api/) site.
+2. Put it in the `BRAVE_API_KEY` environment variable. For the current window only, in PowerShell:
+   ```
+   $env:BRAVE_API_KEY = "your key"
+   ```
+   or on macOS and Linux:
+   ```
+   export BRAVE_API_KEY="your key"
+   ```
+3. Name the engine, alone or with others:
+   ```
+   python -m searchduper -s "Your Search Query" -e brave-api mojeek duckduckgo
+   ```
+
+Brave charges for each request, and one request returns up to 20 results: `-n 50` takes about 3
+requests. Brave stops at 10 requests, or 200 results, per search. Don't combine `brave-api` with
+`brave`: both use the same index, so shared links would look more relevant than they are.
 
 ## Develop
 ```

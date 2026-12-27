@@ -1,4 +1,8 @@
+import io
+import json
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from ddgs.engines import ENGINES as DDGS_ENGINES
@@ -37,7 +41,7 @@ def fake_ddgs(monkeypatch):
 
 def test_all_our_engines_are_enabled_in_ddgs():
     # Fails when a new ddgs release disables an engine we rely on.
-    assert set(engines.ENGINES) <= set(DDGS_ENGINES["text"])
+    assert set(engines.FREE_ENGINES) <= set(DDGS_ENGINES["text"])
 
 
 def test_requests_pages_until_the_limit(fake_ddgs):
@@ -143,3 +147,98 @@ def test_works_with_the_real_ddgs_library(monkeypatch):
         ("Second", "https://a.com/2", "Text two"),
     ]
     assert requests == [("https://www.mojeek.com/search", {"q": "C# & R&D"})]
+
+
+@pytest.fixture
+def fake_brave_api(monkeypatch):
+    """Replace Brave's API with canned responses: (status, body) in the order of requests."""
+    responses = []
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        assert timeout
+        requests.append(request)
+        status, body = responses[len(requests) - 1]
+        content = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+        if status != 200:
+            raise HTTPError(request.full_url, status, "Reason", {}, content)
+        return content
+
+    monkeypatch.setattr(engines, "urlopen", fake_urlopen)
+    monkeypatch.setattr(engines, "PAUSE_BETWEEN_PAGES_SECONDS", 0)
+    monkeypatch.setenv("BRAVE_API_KEY", " secret-key\n")
+    return responses, requests
+
+
+def brave_page(*urls, more):
+    results = [{"title": "Q&amp;A", "url": url, "description": "It&#x27;s"} for url in urls]
+    return 200, {"query": {"more_results_available": more}, "web": {"results": results}}
+
+
+def test_brave_api_reads_every_page(fake_brave_api):
+    responses, requests = fake_brave_api
+    responses += [brave_page("https://a.com", more=True), brave_page("https://b.com", more=False)]
+
+    report = engines.search_engine("brave-api", "C# & R&D", 50)
+
+    assert report.problem is None
+    assert [(h.title, h.url, h.snippet) for h in report.hits] == [
+        ("Q&A", "https://a.com", "It's"),
+        ("Q&A", "https://b.com", "It's"),
+    ]
+    sent = [parse_qs(urlsplit(r.full_url).query) for r in requests]
+    assert [(p["q"], p["count"], p["offset"]) for p in sent] == [
+        (["C# & R&D"], ["20"], ["0"]),
+        (["C# & R&D"], ["20"], ["1"]),
+    ]
+    assert requests[0].get_header("X-subscription-token") == "secret-key"
+
+
+def test_brave_api_makes_no_more_paid_requests_than_needed(fake_brave_api):
+    responses, requests = fake_brave_api
+    responses += [brave_page("https://a.com", "https://b.com", more=True)] * 2
+
+    assert len(engines.search_engine("brave-api", "q", 2).hits) == 2
+    assert len(requests) == 1
+
+
+def test_brave_api_stops_at_the_last_page_brave_allows(fake_brave_api):
+    responses, requests = fake_brave_api
+    responses += [brave_page(f"https://site{i}.com", more=True) for i in range(20)]
+
+    assert len(engines.search_engine("brave-api", "q", 1000).hits) == 10
+    assert len(requests) == 10
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (422, {"error": {"detail": "The token is invalid."}}, "HTTP 422: The token is invalid."),
+        (429, {"unexpected": "shape"}, "HTTP 429: Reason"),
+        (502, b"<html>not json</html>", "HTTP 502: Reason"),
+    ],
+)
+def test_brave_api_errors_are_explained(fake_brave_api, status, body, expected):
+    responses, _ = fake_brave_api
+    responses.append((status, body))
+
+    assert engines.search_engine("brave-api", "q", 5).problem == expected
+
+
+def test_brave_api_without_matches(fake_brave_api):
+    responses, _ = fake_brave_api
+    responses.append((200, {"query": {"more_results_available": False}}))
+
+    assert engines.search_engine("brave-api", "q", 5).problem == "found no matches"
+
+
+@pytest.mark.parametrize("key", ["", "  ", "secret\nkey", "s\u00e9cret"])
+def test_brave_api_needs_a_valid_key_and_never_shows_it(fake_brave_api, monkeypatch, key):
+    _, requests = fake_brave_api
+    monkeypatch.setenv("BRAVE_API_KEY", key)
+
+    problem = engines.search_engine("brave-api", "q", 5).problem
+
+    assert "BRAVE_API_KEY" in problem
+    assert "cret" not in problem
+    assert requests == []
